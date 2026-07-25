@@ -1,0 +1,1016 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kinesthetics MT — Pose Analysis + Recording</title>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=DM+Mono:wght@300;400&display=swap" rel="stylesheet">
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver, DrawingUtils } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3";
+
+// ---- State ----
+let poseLandmarker = null;
+let lastVideoTime = -1;
+let animFrame = null;
+let isDetecting = false;
+
+// Recording state
+let mediaRecorder = null;
+let recordedChunks = [];
+let isRecording = false;
+let recordStartTime = null;
+let recordTimerInterval = null;
+let sessionEvents = [];
+let lastEventTimes = {}; // debounce repeated warnings
+let recordedBlobUrl = null;
+
+const LM = {
+  NOSE: 0,
+  LEFT_SHOULDER: 11, RIGHT_SHOULDER: 12,
+  LEFT_ELBOW: 13, RIGHT_ELBOW: 14,
+  LEFT_WRIST: 15, RIGHT_WRIST: 16,
+  LEFT_HIP: 23, RIGHT_HIP: 24,
+  LEFT_KNEE: 25, RIGHT_KNEE: 26
+};
+
+// ---- Load model ----
+async function loadModel() {
+  const statusEl = document.getElementById('model-status');
+  statusEl.textContent = 'Loading pose model…';
+  try {
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+    );
+    poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+        delegate: "GPU"
+      },
+      runningMode: "VIDEO",
+      numPoses: 1,
+      minPoseDetectionConfidence: 0.5,
+      minPosePresenceConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+    statusEl.textContent = 'Model ready';
+    statusEl.style.color = 'var(--green-light)';
+    document.getElementById('status-dot').classList.add('live');
+    const btn = document.getElementById('start-btn');
+    btn.disabled = false;
+    btn.classList.remove('disabled');
+  } catch (err) {
+    statusEl.textContent = 'Model load failed — check network';
+    statusEl.style.color = 'var(--clay)';
+    console.error(err);
+  }
+}
+
+// ---- Camera ----
+async function startCamera() {
+  const video = document.getElementById('video');
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 1280, height: 720, facingMode: 'user' }
+    });
+    video.srcObject = stream;
+    video.addEventListener('loadeddata', () => {
+      isDetecting = true;
+      document.getElementById('start-btn').style.display = 'none';
+      document.getElementById('live-controls').style.display = 'flex';
+      document.getElementById('overlay-prompt').style.display = 'none';
+      video.classList.add('active');
+      detectLoop();
+    }, { once: true });
+  } catch (err) {
+    document.getElementById('model-status').textContent = 'Camera access denied';
+    document.getElementById('model-status').style.color = 'var(--clay)';
+  }
+}
+
+function stopCamera() {
+  if (isRecording) stopRecording();
+  const video = document.getElementById('video');
+  isDetecting = false;
+  if (animFrame) cancelAnimationFrame(animFrame);
+  if (video.srcObject) {
+    video.srcObject.getTracks().forEach(t => t.stop());
+    video.srcObject = null;
+  }
+  video.classList.remove('active');
+  document.getElementById('start-btn').style.display = 'flex';
+  document.getElementById('live-controls').style.display = 'none';
+  document.getElementById('overlay-prompt').style.display = 'flex';
+  document.getElementById('feedback-list').innerHTML = '<div class="no-pose">Camera off</div>';
+  document.getElementById('posture-score').textContent = '—';
+}
+
+// ---- Recording ----
+function startRecording() {
+  const canvas = document.getElementById('pose-canvas');
+  const canvasStream = canvas.captureStream(30);
+
+  recordedChunks = [];
+  sessionEvents = [];
+  lastEventTimes = {};
+  recordStartTime = Date.now();
+
+  // Pick best available codec
+  let mime = 'video/webm;codecs=vp9';
+  if (!MediaRecorder.isTypeSupported(mime)) mime = 'video/webm;codecs=vp8';
+  if (!MediaRecorder.isTypeSupported(mime)) mime = 'video/webm';
+  if (!MediaRecorder.isTypeSupported(mime)) mime = 'video/mp4';
+
+  try {
+    mediaRecorder = new MediaRecorder(canvasStream, { mimeType: mime, videoBitsPerSecond: 2500000 });
+  } catch(e) {
+    mediaRecorder = new MediaRecorder(canvasStream);
+  }
+
+  mediaRecorder.ondataavailable = e => {
+    if (e.data.size > 0) recordedChunks.push(e.data);
+  };
+
+  mediaRecorder.onstop = () => {
+    const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType });
+    if (recordedBlobUrl) URL.revokeObjectURL(recordedBlobUrl);
+    recordedBlobUrl = URL.createObjectURL(blob);
+    showPlayback(blob);
+  };
+
+  mediaRecorder.start(1000);
+  isRecording = true;
+
+  document.getElementById('rec-btn').style.display = 'none';
+  document.getElementById('rec-stop-btn').style.display = 'flex';
+  document.getElementById('rec-indicator').style.display = 'flex';
+
+  recordTimerInterval = setInterval(() => {
+    const elapsed = Math.floor((Date.now() - recordStartTime) / 1000);
+    const m = String(Math.floor(elapsed / 60)).padStart(2, '0');
+    const s = String(elapsed % 60).padStart(2, '0');
+    document.getElementById('rec-timer').textContent = `${m}:${s}`;
+  }, 500);
+
+  logEvent('session', 'Recording started');
+}
+
+function stopRecording() {
+  if (!mediaRecorder || !isRecording) return;
+  isRecording = false;
+  logEvent('session', 'Recording stopped');
+  mediaRecorder.stop();
+  clearInterval(recordTimerInterval);
+  document.getElementById('rec-btn').style.display = 'flex';
+  document.getElementById('rec-stop-btn').style.display = 'none';
+  document.getElementById('rec-indicator').style.display = 'none';
+}
+
+function logEvent(type, message) {
+  if (!isRecording && type !== 'session') return;
+  const elapsed = recordStartTime ? (Date.now() - recordStartTime) / 1000 : 0;
+  const m = String(Math.floor(elapsed / 60)).padStart(2, '0');
+  const s = String(Math.floor(elapsed % 60)).padStart(2, '0');
+  sessionEvents.push({ time: elapsed, stamp: `${m}:${s}`, type, message });
+}
+
+// Debounced warning logging (log same warning at most every 5s)
+function logWarning(id, message) {
+  if (!isRecording) return;
+  const now = Date.now();
+  if (!lastEventTimes[id] || now - lastEventTimes[id] > 5000) {
+    lastEventTimes[id] = now;
+    logEvent('warn', message);
+  }
+}
+
+// ---- Playback ----
+function showPlayback(blob) {
+  const modal = document.getElementById('playback-modal');
+  const playbackVideo = document.getElementById('playback-video');
+  playbackVideo.src = recordedBlobUrl;
+  modal.style.display = 'flex';
+
+  // Populate session log
+  const logEl = document.getElementById('session-log');
+  const warnings = sessionEvents.filter(e => e.type === 'warn');
+  if (warnings.length === 0) {
+    logEl.innerHTML = '<div class="log-empty">No posture warnings during this session — clean mechanics ✓</div>';
+  } else {
+    logEl.innerHTML = warnings.map(e => `
+      <div class="log-item" data-time="${e.time}">
+        <span class="log-stamp">${e.stamp}</span>
+        <span class="log-msg">${e.message}</span>
+      </div>
+    `).join('');
+    // Click to jump
+    logEl.querySelectorAll('.log-item').forEach(item => {
+      item.addEventListener('click', () => {
+        playbackVideo.currentTime = parseFloat(item.dataset.time);
+        playbackVideo.play();
+      });
+    });
+  }
+
+  // Download setup
+  const dlBtn = document.getElementById('download-btn');
+  dlBtn.onclick = () => {
+    const a = document.createElement('a');
+    a.href = recordedBlobUrl;
+    const date = new Date().toISOString().slice(0,16).replace('T','_').replace(':','');
+    a.download = `kinesthetics-session-${date}.webm`;
+    a.click();
+  };
+
+  const sizeMB = (blob.size / 1048576).toFixed(1);
+  document.getElementById('rec-size').textContent = `${sizeMB} MB`;
+}
+
+function closePlayback() {
+  document.getElementById('playback-modal').style.display = 'none';
+  const v = document.getElementById('playback-video');
+  v.pause();
+}
+
+// ---- Detection loop ----
+function detectLoop() {
+  if (!isDetecting) return;
+  const video = document.getElementById('video');
+  const canvas = document.getElementById('pose-canvas');
+  const ctx = canvas.getContext('2d');
+
+  canvas.width = video.videoWidth || 1280;
+  canvas.height = video.videoHeight || 720;
+
+  if (video.currentTime !== lastVideoTime && poseLandmarker) {
+    lastVideoTime = video.currentTime;
+    const results = poseLandmarker.detectForVideo(video, performance.now());
+    renderFrame(ctx, video, canvas, results);
+  }
+  animFrame = requestAnimationFrame(detectLoop);
+}
+
+function renderFrame(ctx, video, canvas, results) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+  if (results.landmarks && results.landmarks.length > 0) {
+    const lms = results.landmarks[0];
+    const drawUtils = new DrawingUtils(ctx);
+
+    drawUtils.drawConnectors(lms, PoseLandmarker.POSE_CONNECTIONS, {
+      color: 'rgba(212,165,116,0.5)', lineWidth: 2
+    });
+    drawUtils.drawLandmarks(lms, {
+      color: 'rgba(212,165,116,0.9)', fillColor: 'rgba(42,31,22,0.8)', lineWidth: 1, radius: 4
+    });
+
+    const checks = analyzePosture(lms, canvas.width, canvas.height);
+    updateFeedbackPanel(checks);
+    drawPostureOverlays(ctx, checks);
+
+    // Recording indicator burned into canvas
+    if (isRecording) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(196,90,74,0.9)';
+      ctx.beginPath();
+      ctx.arc(canvas.width - 30, 30, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.font = '14px monospace';
+      ctx.fillStyle = 'rgba(244,239,233,0.9)';
+      ctx.textAlign = 'right';
+      const elapsed = Math.floor((Date.now() - recordStartTime) / 1000);
+      const m = String(Math.floor(elapsed / 60)).padStart(2, '0');
+      const s = String(elapsed % 60).padStart(2, '0');
+      ctx.fillText(`REC ${m}:${s}`, canvas.width - 48, 35);
+      ctx.restore();
+    }
+  } else {
+    updateFeedbackPanel([]);
+  }
+}
+
+// ---- Geometry ----
+function toPixel(lm, w, h) { return { x: lm.x * w, y: lm.y * h, z: lm.z, vis: lm.visibility }; }
+
+function angle3(a, b, c) {
+  const ab = { x: a.x - b.x, y: a.y - b.y };
+  const cb = { x: c.x - b.x, y: c.y - b.y };
+  const dot = ab.x * cb.x + ab.y * cb.y;
+  const mA = Math.hypot(ab.x, ab.y), mC = Math.hypot(cb.x, cb.y);
+  if (!mA || !mC) return 180;
+  return Math.acos(Math.max(-1, Math.min(1, dot / (mA * mC)))) * 180 / Math.PI;
+}
+
+function verticalAngle(a, b) {
+  return Math.abs(Math.atan2(b.x - a.x, b.y - a.y) * 180 / Math.PI);
+}
+
+function midpoint(a, b) { return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; }
+
+// ---- Posture Analysis ----
+function analyzePosture(lms, w, h) {
+  const p = i => toPixel(lms[i], w, h);
+  const checks = [];
+
+  const lSh = p(LM.LEFT_SHOULDER), rSh = p(LM.RIGHT_SHOULDER);
+  const lEl = p(LM.LEFT_ELBOW), rEl = p(LM.RIGHT_ELBOW);
+  const lWr = p(LM.LEFT_WRIST), rWr = p(LM.RIGHT_WRIST);
+  const lHip = p(LM.LEFT_HIP), rHip = p(LM.RIGHT_HIP);
+  const lKn = p(LM.LEFT_KNEE), rKn = p(LM.RIGHT_KNEE);
+  const nose = p(LM.NOSE);
+
+  const midSh = midpoint(lSh, rSh);
+  const midHip = midpoint(lHip, rHip);
+
+  // Shoulder tilt
+  const shoulderTilt = Math.abs(lSh.y - rSh.y) / h * 100;
+  if (shoulderTilt > 3) {
+    checks.push({ id: 'shoulder-tilt', label: 'Shoulder Tilt', status: 'warn',
+      message: 'Shoulders uneven — level them to distribute load.', points: [lSh, rSh] });
+    logWarning('shoulder-tilt', 'Shoulders uneven');
+  } else {
+    checks.push({ id: 'shoulder-tilt', label: 'Shoulders', status: 'ok',
+      message: 'Shoulders level ✓', points: [lSh, rSh] });
+  }
+
+  // Spinal lean
+  const spineAngle = verticalAngle(midSh, midHip);
+  if (spineAngle > 25) {
+    checks.push({ id: 'spine', label: 'Spinal Lean', status: 'warn',
+      message: `Spine at ${Math.round(spineAngle)}° lateral lean. Hinge from hips instead.`, points: [midSh, midHip] });
+    logWarning('spine', `Spinal lean ${Math.round(spineAngle)}°`);
+  } else if (spineAngle > 12) {
+    checks.push({ id: 'spine', label: 'Spinal Lean', status: 'caution',
+      message: `Slight lateral lean (${Math.round(spineAngle)}°). Watch your base.`, points: [midSh, midHip] });
+  } else {
+    checks.push({ id: 'spine', label: 'Spine', status: 'ok',
+      message: 'Spine aligned ✓', points: [midSh, midHip] });
+  }
+
+  // Elbow lock
+  if (lWr.vis > 0.5 && lEl.vis > 0.5) {
+    const lAngle = angle3(lSh, lEl, lWr);
+    if (lAngle > 175) {
+      checks.push({ id: 'elbow', label: 'Elbow Lock', status: 'warn',
+        message: 'Elbows near full extension — keep a soft bend.', points: [lEl, rEl] });
+      logWarning('elbow', 'Elbows locked');
+    } else if (lAngle < 90) {
+      checks.push({ id: 'elbow', label: 'Elbow Angle', status: 'caution',
+        message: 'Elbows very bent — may limit stroke reach.', points: [lEl, rEl] });
+    } else {
+      checks.push({ id: 'elbow', label: 'Elbows', status: 'ok',
+        message: `Elbow angle good (${Math.round(lAngle)}°) ✓`, points: [lEl, rEl] });
+    }
+  }
+
+  // Shoulder elevation
+  if ((lEl.y - lSh.y) < -h * 0.03 || (rEl.y - rSh.y) < -h * 0.03) {
+    checks.push({ id: 'shoulder-raise', label: 'Shoulder Raise', status: 'warn',
+      message: 'Shoulders elevated — drop them away from ears.', points: [lSh, rSh] });
+    logWarning('shoulder-raise', 'Shoulders elevated toward ears');
+  }
+
+  // Head position
+  if (nose.vis > 0.5) {
+    const fwd = Math.abs(nose.x - midSh.x) / w * 100;
+    if (fwd > 8) {
+      checks.push({ id: 'neck', label: 'Head Position', status: 'caution',
+        message: 'Head forward of shoulders — chin level with floor.', points: [nose, midSh] });
+    } else {
+      checks.push({ id: 'neck', label: 'Head Position', status: 'ok',
+        message: 'Head position neutral ✓', points: [nose] });
+    }
+  }
+
+  // Stance
+  if (lKn.vis > 0.5 && rKn.vis > 0.5) {
+    const stanceWidth = Math.abs(lKn.x - rKn.x) / w * 100;
+    if (stanceWidth < 8) {
+      checks.push({ id: 'stance', label: 'Stance Width', status: 'caution',
+        message: 'Narrow stance — widen base for stability.', points: [lKn, rKn] });
+    } else {
+      checks.push({ id: 'stance', label: 'Stance', status: 'ok',
+        message: 'Stable stance ✓', points: [lKn, rKn] });
+    }
+  }
+
+  return checks;
+}
+
+function drawPostureOverlays(ctx, checks) {
+  checks.forEach(check => {
+    if (!check.points) return;
+    ctx.save();
+    if (check.status === 'warn') {
+      ctx.strokeStyle = 'rgba(160,114,90,0.9)';
+      ctx.lineWidth = 2;
+      if (check.points.length === 2) {
+        ctx.setLineDash([5, 3]);
+        ctx.beginPath();
+        ctx.moveTo(check.points[0].x, check.points[0].y);
+        ctx.lineTo(check.points[1].x, check.points[1].y);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      check.points.forEach(pt => {
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 14, 0, Math.PI * 2);
+        ctx.stroke();
+      });
+    } else if (check.status === 'ok') {
+      ctx.strokeStyle = 'rgba(90,122,92,0.6)';
+      ctx.lineWidth = 1.5;
+      check.points.forEach(pt => {
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 10, 0, Math.PI * 2);
+        ctx.stroke();
+      });
+    }
+    ctx.restore();
+  });
+}
+
+function updateFeedbackPanel(checks) {
+  const panel = document.getElementById('feedback-list');
+  const scoreEl = document.getElementById('posture-score');
+
+  if (checks.length === 0) {
+    panel.innerHTML = '<div class="no-pose">No pose detected — step into frame</div>';
+    scoreEl.textContent = '—';
+    scoreEl.style.color = 'var(--umber)';
+    return;
+  }
+
+  const okCount = checks.filter(c => c.status === 'ok').length;
+  const score = Math.round((okCount / checks.length) * 100);
+  scoreEl.textContent = score + '%';
+  scoreEl.style.color = score >= 80 ? 'var(--green-light)' : score >= 60 ? 'var(--highlight)' : 'var(--clay)';
+
+  panel.innerHTML = checks.map(check => `
+    <div class="feedback-item ${check.status}">
+      <div class="feedback-indicator ${check.status}"></div>
+      <div>
+        <div class="feedback-label">${check.label}</div>
+        <div class="feedback-msg">${check.message}</div>
+      </div>
+    </div>
+  `).join('');
+}
+
+// ---- Technique data: cues + background ----
+const techniqueData = {
+  effleurage: {
+    name: 'Effleurage',
+    origin: 'From the French effleurer — "to skim" or "to touch lightly."',
+    background: 'Effleurage is the foundational stroke of Swedish massage, systematized in the 19th century by Per Henrik Ling of Sweden and later given its French terminology by Dutch physician Johann Georg Mezger, who classified the core techniques still taught today. It is almost always the opening and closing stroke of a session: it spreads the lubricant, warms superficial tissue, allows the therapist to palpate and assess the region, and accustoms the client\'s nervous system to touch.',
+    physiology: 'Long gliding strokes toward the heart mechanically assist venous and lymphatic return — this is why direction matters. Light effleurage acts primarily on the skin and nervous system (parasympathetic downregulation); deeper effleurage begins to affect superficial muscle and fascia. Research associates slow-stroke effleurage with reduced heart rate and cortisol markers.',
+    cues: ['Keep wrists below heart level', 'Lean from hips, not shoulders', 'Soft elbows — never locked', 'Weight transfers forward with each stroke']
+  },
+  petrissage: {
+    name: 'Petrissage',
+    origin: 'From the French pétrir — "to knead," as in kneading dough.',
+    background: 'The second pillar of Mezger\'s classification. Petrissage lifts tissue away from underlying structures rather than compressing it against them — a fundamentally different mechanical action from effleurage. Historically it was central to European spa and medical gymnastics traditions, valued for what 19th-century practitioners called "tissue nutrition."',
+    physiology: 'Lifting and squeezing muscle bellies creates alternating compression and decompression of local blood vessels — a pumping effect that increases local circulation. It mechanically mobilizes muscle against fascia, addressing adhesion between tissue layers. The rhythmic quality also produces a strong proprioceptive input that can reduce protective muscle guarding.',
+    cues: ['Shift weight side to side', 'Shoulders relaxed and low', 'Power from torso rotation', 'Avoid hunching over the table']
+  },
+  tapotement: {
+    name: 'Tapotement',
+    origin: 'From the French tapoter — "to tap" or "to drum."',
+    background: 'The percussion family: hacking, cupping, tapping, pounding, and slapping. Historically prominent in sports massage and in respiratory physiotherapy — cupping over the ribcage was long used to help mobilize bronchial secretions. Its character is stimulating rather than sedating, which is why it appears mid-session or in pre-event athletic preparation rather than at the close of relaxation work.',
+    physiology: 'Rapid percussive input briefly increases local blood flow and stimulates muscle spindle activity — brief tapotement can momentarily increase muscle tone, which is the basis of its use in athletic preparation. Sustained application over a longer period has the opposite, fatiguing effect on the reflex. The strike must rebound instantly; the effect comes from frequency, not force.',
+    cues: ['Wrists completely loose', 'Movement from elbow only', 'Upright posture — don\'t lean in', 'Relax shoulder girdle']
+  },
+  friction: {
+    name: 'Friction',
+    origin: 'From the Latin fricare — "to rub." Deep transverse friction is associated with Dr. James Cyriax.',
+    background: 'While superficial friction appears throughout massage history, deep transverse (cross-fiber) friction was formalized in the 20th century by British orthopedic physician James Cyriax, who used it to treat tendon and ligament lesions. His premise: controlled, precisely localized friction perpendicular to fiber direction could influence how scar tissue organizes during healing.',
+    physiology: 'The digit and the skin move together as one unit over deeper tissue — there is no gliding at the skin surface. The proposed mechanisms include realignment of collagen fibers in healing tissue, breakdown of adhesions between tissue planes, and a temporary analgesic effect (likely via the gate-control mechanism) that appears after roughly one to two minutes of sustained application. It is among the most specific and least comfortable techniques, so precision and communication are essential.',
+    cues: ['Stack joints: thumb-wrist-elbow', 'Full body lean into contact point', 'Lock wrist — use body weight', 'Reinforce with second finger if needed']
+  },
+  trigger: {
+    name: 'Trigger Point',
+    origin: 'Termed by Dr. Janet Travell; developed with Dr. David Simons.',
+    background: 'Trigger point therapy grew from the clinical work of Janet Travell — who was also White House physician to President Kennedy, treating his chronic back pain — and her collaborator David Simons. Their two-volume "Myofascial Pain and Dysfunction: The Trigger Point Manual" mapped characteristic referral patterns: predictable ways a hyperirritable point in one muscle projects pain elsewhere. The technique of sustained pressure is called ischemic compression.',
+    physiology: 'A trigger point is understood as a hyperirritable spot within a taut band of muscle fiber — a small region of sustained contraction with locally compromised circulation. Sustained compression temporarily blanches the tissue; on release, blood flow returns in a flush that appears to help the contracted fibers release. Referral patterns are reproducible enough that Travell and Simons could chart them muscle by muscle — pressing a point in the upper trapezius, for instance, classically refers up the neck to the temple.',
+    cues: ['Stable lunge stance', 'Breathe out as you apply pressure', 'Never hyperextend thumb', 'Check in with client every 5–8 seconds']
+  },
+  vibration: {
+    name: 'Vibration',
+    origin: 'One of Mezger\'s original classification of strokes.',
+    background: 'The subtlest of the classical techniques and physically the most demanding to sustain manually — which is why mechanical vibration devices appeared as early as the late 19th century. Fine manual vibration transmits a tremor from the therapist\'s whole arm into the tissue while maintaining continuous, light contact.',
+    physiology: 'Vibration at roughly 5–10 Hz provides continuous novel input to mechanoreceptors, which can interrupt pain signaling (gate control) and reset muscle spindle sensitivity — the sense organs that govern a muscle\'s resting tension. Clinically it is used to soothe irritated areas that cannot tolerate direct pressure, and along nerve pathways for a calming systemic effect.',
+    cues: ['Isometric tension whole arm', 'Shoulder is the generator', 'Elbow slightly flexed', 'Keep contact light and constant']
+  }
+};
+
+let currentTechnique = 'effleurage';
+
+function updateTechnique(tech) {
+  currentTechnique = tech;
+  const data = techniqueData[tech];
+  document.getElementById('tips-list').innerHTML = data.cues.map(t =>
+    `<div class="tip-item"><span class="tip-dot"></span>${t}</div>`
+  ).join('');
+}
+
+function showBackground(tech) {
+  const data = techniqueData[tech];
+  document.getElementById('bg-title').textContent = data.name;
+  document.getElementById('bg-origin').textContent = data.origin;
+  document.getElementById('bg-history').textContent = data.background;
+  document.getElementById('bg-physio').textContent = data.physiology;
+  document.getElementById('background-modal').style.display = 'flex';
+}
+
+// ---- Wire up ----
+document.addEventListener('DOMContentLoaded', () => {
+  loadModel();
+
+  document.getElementById('start-btn').addEventListener('click', startCamera);
+  document.getElementById('cam-stop-btn').addEventListener('click', stopCamera);
+  document.getElementById('rec-btn').addEventListener('click', startRecording);
+  document.getElementById('rec-stop-btn').addEventListener('click', stopRecording);
+  document.getElementById('playback-close').addEventListener('click', closePlayback);
+  document.getElementById('background-close').addEventListener('click', () => {
+    document.getElementById('background-modal').style.display = 'none';
+  });
+  document.getElementById('bg-info-btn').addEventListener('click', () => showBackground(currentTechnique));
+
+  document.querySelectorAll('.tech-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tech-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      updateTechnique(btn.dataset.tech);
+    });
+  });
+
+  updateTechnique('effleurage');
+});
+</script>
+
+<style>
+  :root {
+    --sand: #e8ddd0;
+    --warm: #c9b99a;
+    --deep: #2a1f16;
+    --umber: #6b4c35;
+    --clay: #a0725a;
+    --mist: #f4efe9;
+    --green-light: #7da67f;
+    --highlight: #d4a574;
+    --rec: #c45a4a;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: var(--deep);
+    color: var(--sand);
+    font-family: 'Cormorant Garamond', serif;
+    height: 100vh;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  body::before {
+    content: '';
+    position: fixed; inset: 0;
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.04'/%3E%3C/svg%3E");
+    pointer-events: none; z-index: 999; opacity: 0.25;
+  }
+
+  header {
+    padding: 0.9rem 1.5rem;
+    display: flex; align-items: center; gap: 1.5rem;
+    border-bottom: 1px solid rgba(201,185,154,0.12);
+    flex-shrink: 0;
+  }
+
+  .logo {
+    font-family: 'DM Mono', monospace;
+    font-size: 0.8rem; font-weight: 300;
+    letter-spacing: 0.2em; text-transform: uppercase;
+    color: var(--warm);
+  }
+  .logo span { color: var(--highlight); }
+
+  .model-status-wrap {
+    display: flex; align-items: center; gap: 0.5rem;
+    margin-left: auto;
+    font-family: 'DM Mono', monospace; font-size: 0.62rem; color: var(--umber);
+  }
+  #model-status { font-family: 'DM Mono', monospace; font-size: 0.62rem; color: var(--umber); transition: color 0.3s; }
+  .status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--umber); }
+  .status-dot.live { background: var(--green-light); animation: pulse 1.5s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:0.4; } }
+
+  .app-body {
+    display: grid;
+    grid-template-columns: 1fr 300px;
+    flex: 1; overflow: hidden;
+  }
+
+  .video-area { position: relative; background: #0e0a07; overflow: hidden; }
+
+  #video { width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 0.5s; position:absolute; inset:0; }
+  #video.active { opacity: 1; }
+  #pose-canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+
+  .overlay-prompt {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 1.5rem; background: rgba(14,10,7,0.75); z-index: 5;
+  }
+  .overlay-prompt svg { opacity: 0.3; }
+  .overlay-title { font-size: 1.8rem; font-style: italic; font-weight: 300; color: var(--warm); text-align: center; }
+  .overlay-sub {
+    font-family: 'DM Mono', monospace; font-size: 0.65rem;
+    letter-spacing: 0.18em; text-transform: uppercase;
+    color: var(--umber); text-align: center; max-width: 340px; line-height: 1.8;
+  }
+
+  .cam-btn {
+    display: flex; align-items: center; gap: 0.6rem;
+    padding: 0.7rem 1.6rem;
+    border: 1px solid var(--highlight); background: transparent;
+    color: var(--highlight);
+    font-family: 'DM Mono', monospace; font-size: 0.7rem;
+    letter-spacing: 0.16em; text-transform: uppercase;
+    cursor: pointer; border-radius: 2px; transition: all 0.2s;
+  }
+  .cam-btn:hover:not(.disabled) { background: rgba(212,165,116,0.12); }
+  .cam-btn.disabled { opacity: 0.35; cursor: not-allowed; border-color: var(--umber); color: var(--umber); }
+  .cam-btn.rec { border-color: var(--rec); color: var(--rec); }
+  .cam-btn.rec:hover { background: rgba(196,90,74,0.12); }
+  .cam-btn.subtle { border-color: rgba(201,185,154,0.3); color: var(--warm); }
+  .cam-btn.subtle:hover { background: rgba(201,185,154,0.08); }
+
+  .score-badge {
+    position: absolute; top: 1rem; left: 1rem;
+    background: rgba(14,10,7,0.8);
+    border: 1px solid rgba(201,185,154,0.15);
+    border-radius: 4px; padding: 0.6rem 1rem;
+    backdrop-filter: blur(4px); z-index: 4;
+  }
+  .score-label {
+    font-family: 'DM Mono', monospace; font-size: 0.55rem;
+    letter-spacing: 0.2em; text-transform: uppercase;
+    color: var(--umber); margin-bottom: 0.2rem;
+  }
+  #posture-score { font-size: 2rem; font-weight: 300; color: var(--green-light); line-height: 1; transition: color 0.4s; }
+
+  /* Rec indicator */
+  #rec-indicator {
+    position: absolute; top: 1rem; right: 1rem;
+    display: none; align-items: center; gap: 0.5rem;
+    background: rgba(14,10,7,0.8);
+    border: 1px solid rgba(196,90,74,0.4);
+    border-radius: 4px; padding: 0.45rem 0.8rem;
+    font-family: 'DM Mono', monospace; font-size: 0.68rem;
+    color: var(--rec); z-index: 4;
+  }
+  .rec-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--rec); animation: pulse 1s infinite; }
+
+  /* Live controls */
+  #live-controls {
+    position: absolute; bottom: 1rem; left: 50%;
+    transform: translateX(-50%);
+    display: none; gap: 0.75rem; z-index: 4;
+  }
+  #rec-stop-btn { display: none; }
+
+  /* SIDEBAR */
+  .sidebar {
+    border-left: 1px solid rgba(201,185,154,0.1);
+    display: flex; flex-direction: column; overflow: hidden;
+    background: rgba(0,0,0,0.2);
+  }
+
+  .sidebar-section {
+    padding: 1.1rem 1.25rem 0.9rem;
+    border-bottom: 1px solid rgba(201,185,154,0.08);
+  }
+
+  .section-label {
+    font-family: 'DM Mono', monospace; font-size: 0.58rem;
+    letter-spacing: 0.22em; text-transform: uppercase;
+    color: var(--umber); margin-bottom: 0.7rem;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+
+  .info-btn {
+    background: transparent;
+    border: 1px solid rgba(201,185,154,0.25);
+    color: var(--warm);
+    font-family: 'DM Mono', monospace; font-size: 0.55rem;
+    letter-spacing: 0.1em; text-transform: uppercase;
+    padding: 0.25rem 0.55rem; border-radius: 2px;
+    cursor: pointer; transition: all 0.2s;
+  }
+  .info-btn:hover { border-color: var(--highlight); color: var(--highlight); }
+
+  .tech-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem; }
+  .tech-btn {
+    padding: 0.45rem 0.5rem;
+    background: transparent;
+    border: 1px solid rgba(201,185,154,0.12);
+    border-radius: 3px; color: var(--umber);
+    font-family: 'Cormorant Garamond', serif; font-size: 0.88rem;
+    cursor: pointer; transition: all 0.2s; text-align: center;
+  }
+  .tech-btn:hover { border-color: rgba(201,185,154,0.25); color: var(--warm); }
+  .tech-btn.active { border-color: var(--highlight); background: rgba(212,165,116,0.08); color: var(--mist); }
+
+  #tips-list { display: flex; flex-direction: column; gap: 0.55rem; }
+  .tip-item {
+    display: flex; align-items: flex-start; gap: 0.6rem;
+    font-size: 0.9rem; font-weight: 300; color: var(--warm); line-height: 1.4;
+  }
+  .tip-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--highlight); flex-shrink: 0; margin-top: 0.45rem; }
+
+  .feedback-area { flex: 1; overflow-y: auto; padding: 1.1rem 1.25rem; }
+  #feedback-list { display: flex; flex-direction: column; gap: 0.6rem; }
+
+  .feedback-item {
+    display: flex; align-items: flex-start; gap: 0.65rem;
+    padding: 0.6rem 0.7rem; border-radius: 4px;
+    border: 1px solid transparent; transition: all 0.3s;
+  }
+  .feedback-item.ok { background: rgba(90,122,92,0.08); border-color: rgba(90,122,92,0.15); }
+  .feedback-item.warn { background: rgba(160,114,90,0.1); border-color: rgba(160,114,90,0.25); }
+  .feedback-item.caution { background: rgba(212,165,116,0.07); border-color: rgba(212,165,116,0.18); }
+
+  .feedback-indicator { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; margin-top: 0.35rem; }
+  .feedback-indicator.ok { background: var(--green-light); }
+  .feedback-indicator.warn { background: var(--clay); }
+  .feedback-indicator.caution { background: var(--highlight); }
+
+  .feedback-label {
+    font-family: 'DM Mono', monospace; font-size: 0.6rem;
+    letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--umber); margin-bottom: 0.2rem;
+  }
+  .feedback-msg { font-size: 0.85rem; font-weight: 300; line-height: 1.4; color: var(--warm); }
+  .no-pose {
+    font-family: 'DM Mono', monospace; font-size: 0.65rem;
+    color: var(--umber); text-align: center; padding: 1.5rem 0;
+    letter-spacing: 0.08em;
+  }
+
+  .disclaimer {
+    padding: 0.6rem 1.25rem;
+    border-top: 1px solid rgba(201,185,154,0.08);
+    font-family: 'DM Mono', monospace; font-size: 0.55rem;
+    color: rgba(107,76,53,0.7); line-height: 1.5;
+  }
+
+  /* MODALS */
+  .modal {
+    position: fixed; inset: 0;
+    background: rgba(14,10,7,0.88);
+    display: none; align-items: center; justify-content: center;
+    z-index: 100; padding: 2rem;
+    backdrop-filter: blur(6px);
+  }
+
+  .modal-box {
+    background: var(--deep);
+    border: 1px solid rgba(201,185,154,0.2);
+    border-radius: 8px;
+    max-width: 760px; width: 100%;
+    max-height: 88vh;
+    display: flex; flex-direction: column;
+    overflow: hidden;
+  }
+
+  .modal-header {
+    padding: 1.25rem 1.5rem;
+    display: flex; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid rgba(201,185,154,0.12);
+    flex-shrink: 0;
+  }
+
+  .modal-title { font-size: 1.6rem; font-style: italic; font-weight: 300; color: var(--mist); }
+
+  .modal-close {
+    background: transparent; border: 1px solid rgba(201,185,154,0.25);
+    color: var(--warm); width: 30px; height: 30px; border-radius: 50%;
+    cursor: pointer; font-size: 0.9rem; transition: all 0.2s;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .modal-close:hover { border-color: var(--highlight); color: var(--highlight); }
+
+  .modal-body { padding: 1.5rem; overflow-y: auto; }
+
+  /* Playback specifics */
+  #playback-video {
+    width: 100%; border-radius: 6px;
+    background: #000; margin-bottom: 1.25rem;
+    max-height: 45vh;
+  }
+
+  .playback-meta {
+    display: flex; align-items: center; gap: 1rem;
+    margin-bottom: 1.25rem;
+  }
+
+  #rec-size {
+    font-family: 'DM Mono', monospace; font-size: 0.65rem;
+    color: var(--umber); letter-spacing: 0.1em;
+  }
+
+  .log-title {
+    font-family: 'DM Mono', monospace; font-size: 0.6rem;
+    letter-spacing: 0.2em; text-transform: uppercase;
+    color: var(--umber); margin-bottom: 0.75rem;
+  }
+
+  #session-log { display: flex; flex-direction: column; gap: 0.4rem; }
+
+  .log-item {
+    display: flex; align-items: baseline; gap: 0.9rem;
+    padding: 0.5rem 0.75rem;
+    background: rgba(160,114,90,0.08);
+    border: 1px solid rgba(160,114,90,0.18);
+    border-radius: 4px; cursor: pointer;
+    transition: all 0.2s;
+  }
+  .log-item:hover { background: rgba(160,114,90,0.16); border-color: rgba(160,114,90,0.35); }
+
+  .log-stamp {
+    font-family: 'DM Mono', monospace; font-size: 0.7rem;
+    color: var(--highlight); flex-shrink: 0;
+  }
+  .log-msg { font-size: 0.92rem; font-weight: 300; color: var(--warm); }
+  .log-empty {
+    font-size: 0.95rem; font-weight: 300; color: var(--green-light);
+    padding: 0.75rem; text-align: center;
+  }
+
+  .log-hint {
+    font-family: 'DM Mono', monospace; font-size: 0.58rem;
+    color: var(--umber); margin-top: 0.6rem; letter-spacing: 0.05em;
+  }
+
+  /* Background modal specifics */
+  .bg-section { margin-bottom: 1.4rem; }
+  .bg-label {
+    font-family: 'DM Mono', monospace; font-size: 0.6rem;
+    letter-spacing: 0.2em; text-transform: uppercase;
+    color: var(--highlight); margin-bottom: 0.5rem;
+  }
+  .bg-text { font-size: 1.05rem; font-weight: 300; line-height: 1.65; color: var(--sand); }
+  .bg-origin-text { font-size: 1rem; font-style: italic; font-weight: 300; color: var(--warm); }
+
+  ::-webkit-scrollbar { width: 3px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--umber); border-radius: 2px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo"><span>Kinesthetics</span> MT — Pose Analysis</div>
+  <div class="model-status-wrap">
+    <div class="status-dot" id="status-dot"></div>
+    <span id="model-status">Initializing…</span>
+  </div>
+</header>
+
+<div class="app-body">
+
+  <div class="video-area">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="pose-canvas"></canvas>
+
+    <div class="score-badge">
+      <div class="score-label">Posture Score</div>
+      <div id="posture-score">—</div>
+    </div>
+
+    <div id="rec-indicator">
+      <div class="rec-dot"></div>
+      <span id="rec-timer">00:00</span>
+    </div>
+
+    <div class="overlay-prompt" id="overlay-prompt">
+      <svg width="64" height="64" viewBox="0 0 64 64" fill="none">
+        <circle cx="32" cy="20" r="10" stroke="#c9b99a" stroke-width="1.5"/>
+        <line x1="32" y1="30" x2="32" y2="48" stroke="#c9b99a" stroke-width="1.5"/>
+        <line x1="32" y1="38" x2="20" y2="44" stroke="#c9b99a" stroke-width="1.5"/>
+        <line x1="32" y1="38" x2="44" y2="44" stroke="#c9b99a" stroke-width="1.5"/>
+        <line x1="32" y1="48" x2="22" y2="60" stroke="#c9b99a" stroke-width="1.5"/>
+        <line x1="32" y1="48" x2="42" y2="60" stroke="#c9b99a" stroke-width="1.5"/>
+      </svg>
+      <div class="overlay-title">Real-Time Pose Analysis</div>
+      <div class="overlay-sub">Live posture feedback · Session recording with playback · Timestamped mechanics log</div>
+      <button class="cam-btn disabled" id="start-btn" disabled>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><circle cx="6" cy="6" r="5" stroke="currentColor" stroke-width="1.5"/><circle cx="6" cy="6" r="2.5" fill="currentColor"/></svg>
+        Activate Camera
+      </button>
+    </div>
+
+    <div id="live-controls">
+      <button class="cam-btn rec" id="rec-btn">
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor"><circle cx="5" cy="5" r="5"/></svg>
+        Record
+      </button>
+      <button class="cam-btn rec" id="rec-stop-btn">
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor"><rect width="10" height="10" rx="1.5"/></svg>
+        Stop &amp; Review
+      </button>
+      <button class="cam-btn subtle" id="cam-stop-btn">
+        Camera Off
+      </button>
+    </div>
+  </div>
+
+  <aside class="sidebar">
+
+    <div class="sidebar-section">
+      <div class="section-label">
+        Technique
+        <button class="info-btn" id="bg-info-btn">Background ⓘ</button>
+      </div>
+      <div class="tech-grid">
+        <button class="tech-btn active" data-tech="effleurage">Effleurage</button>
+        <button class="tech-btn" data-tech="petrissage">Petrissage</button>
+        <button class="tech-btn" data-tech="tapotement">Tapotement</button>
+        <button class="tech-btn" data-tech="friction">Friction</button>
+        <button class="tech-btn" data-tech="trigger">Trigger Pt</button>
+        <button class="tech-btn" data-tech="vibration">Vibration</button>
+      </div>
+    </div>
+
+    <div class="sidebar-section">
+      <div class="section-label">Mechanics Cues</div>
+      <div id="tips-list"></div>
+    </div>
+
+    <div class="sidebar-section" style="flex:1; display:flex; flex-direction:column; overflow:hidden; padding:1.1rem 0 0; border-bottom:none;">
+      <div class="section-label" style="padding: 0 1.25rem;">Live Posture Feedback</div>
+      <div class="feedback-area">
+        <div id="feedback-list">
+          <div class="no-pose">Activate camera to begin analysis</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="disclaimer">
+      ⓘ Recordings stay on this device — nothing uploads. Pose detection reads visible angles only; clinical judgment always leads.
+    </div>
+
+  </aside>
+</div>
+
+<!-- PLAYBACK MODAL -->
+<div class="modal" id="playback-modal">
+  <div class="modal-box">
+    <div class="modal-header">
+      <div class="modal-title">Session Review</div>
+      <button class="modal-close" id="playback-close">✕</button>
+    </div>
+    <div class="modal-body">
+      <video id="playback-video" controls playsinline></video>
+      <div class="playback-meta">
+        <button class="cam-btn subtle" id="download-btn">
+          <svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M5.5 0 v7 M2.5 4.5 L5.5 7.5 L8.5 4.5 M0.5 10.5 h10" stroke="currentColor" stroke-width="1.2"/></svg>
+          Download
+        </button>
+        <span id="rec-size"></span>
+      </div>
+      <div class="log-title">Mechanics Log — Flagged Moments</div>
+      <div id="session-log"></div>
+      <div class="log-hint">Tap any entry to jump the video to that moment. Close without downloading to discard the recording — nothing is stored.</div>
+    </div>
+  </div>
+</div>
+
+<!-- BACKGROUND MODAL -->
+<div class="modal" id="background-modal">
+  <div class="modal-box">
+    <div class="modal-header">
+      <div class="modal-title" id="bg-title">Technique</div>
+      <button class="modal-close" id="background-close">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="bg-section">
+        <div class="bg-label">Etymology</div>
+        <div class="bg-origin-text" id="bg-origin"></div>
+      </div>
+      <div class="bg-section">
+        <div class="bg-label">History &amp; Lineage</div>
+        <div class="bg-text" id="bg-history"></div>
+      </div>
+      <div class="bg-section">
+        <div class="bg-label">Physiology &amp; Mechanism</div>
+        <div class="bg-text" id="bg-physio"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>
