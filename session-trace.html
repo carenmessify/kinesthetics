@@ -71,6 +71,7 @@ async function beginSession() {
       video: { width: 1280, height: 720, facingMode: 'user' }
     });
     video.srcObject = stream;
+    try { await video.play(); } catch(e) {}
     video.addEventListener('loadeddata', () => {
       isTracing = true;
       sessionStart = Date.now();
@@ -131,6 +132,13 @@ function initCanvas() {
   ctx.fillStyle = palettes[paletteIndex].bg;
   ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
   document.body.style.background = palettes[paletteIndex].bg;
+
+  const ghost = document.getElementById('ghost-canvas');
+  ghost.width = window.innerWidth * dpr;
+  ghost.height = window.innerHeight * dpr;
+  ghost.style.width = window.innerWidth + 'px';
+  ghost.style.height = window.innerHeight + 'px';
+  ghost.getContext('2d').scale(dpr, dpr);
 }
 
 // ================= TRACE LOOP =================
@@ -142,15 +150,30 @@ function traceLoop() {
     lastVideoTime = video.currentTime;
     const results = poseLandmarker.detectForVideo(video, performance.now());
 
+    const ghostCtx = document.getElementById('ghost-canvas').getContext('2d');
+    ghostCtx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+
     if (results.landmarks && results.landmarks.length > 0) {
       const lms = results.landmarks[0];
       const w = window.innerWidth, h = window.innerHeight;
+      setTrackStatus('tracking');
 
       // Mirror x so movement matches intuition (like a mirror)
       const lw = lms[LM.LEFT_WRIST];
       const rw = lms[LM.RIGHT_WRIST];
 
-      if (lw.visibility > 0.55) {
+      // Ghost indicators: faint rings where the model sees each wrist
+      [[lw,'rgba(120,120,120,0.35)'],[rw,'rgba(120,120,120,0.35)']].forEach(([wr, col]) => {
+        if (wr.visibility > 0.2) {
+          ghostCtx.strokeStyle = col;
+          ghostCtx.lineWidth = 1;
+          ghostCtx.beginPath();
+          ghostCtx.arc((1 - wr.x) * w, wr.y * h, 9, 0, Math.PI * 2);
+          ghostCtx.stroke();
+        }
+      });
+
+      if (lw.visibility > 0.35) {
         const pt = { x: (1 - lw.x) * w, y: lw.y * h, t: Date.now() };
         drawSegment(prevLeft, pt, 'left');
         prevLeft = pt;
@@ -159,7 +182,7 @@ function traceLoop() {
         prevLeft = null; // lift the pen when wrist not visible
       }
 
-      if (rw.visibility > 0.55) {
+      if (rw.visibility > 0.35) {
         const pt = { x: (1 - rw.x) * w, y: rw.y * h, t: Date.now() };
         drawSegment(prevRight, pt, 'right');
         prevRight = pt;
@@ -170,10 +193,20 @@ function traceLoop() {
     } else {
       prevLeft = null;
       prevRight = null;
+      setTrackStatus('searching');
     }
   }
 
   animFrame = requestAnimationFrame(traceLoop);
+}
+
+let trackStatusState = '';
+function setTrackStatus(s) {
+  if (s === trackStatusState) return;
+  trackStatusState = s;
+  const el = document.getElementById('track-status');
+  if (!el) return;
+  el.textContent = s === 'tracking' ? '' : 'searching for you — step back so your arms are in frame';
 }
 
 // ================= DRAWING =================
@@ -296,9 +329,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   /* Hidden camera feed — never displayed */
   #video {
-    position: absolute;
-    width: 1px; height: 1px;
-    opacity: 0;
+    position: fixed;
+    left: -2000px; top: 0;
+    width: 640px; height: 360px;
+    opacity: 0.01;
     pointer-events: none;
   }
 
@@ -469,6 +503,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
 <video id="video" autoplay playsinline muted></video>
 <canvas id="trace-canvas"></canvas>
+<canvas id="ghost-canvas" style="position:fixed;inset:0;z-index:2;pointer-events:none;"></canvas>
 
 <!-- INTRO -->
 <div id="intro">
@@ -492,6 +527,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
 <!-- DURING SESSION -->
 <div id="session-ui">
+  <span id="track-status" style="font-family:'DM Mono',monospace;font-size:0.6rem;letter-spacing:0.1em;color:#8a7f72;margin-right:0.8rem;"></span>
   <span id="timer">00:00</span>
   <button class="end" id="end-btn">finish</button>
 </div>
