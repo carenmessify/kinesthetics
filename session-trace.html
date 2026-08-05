@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Session Trace</title>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;1,300&family=DM+Mono:wght@300&display=swap" rel="stylesheet">
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3";
+
+// ================= STATE =================
+let poseLandmarker = null;
+let lastVideoTime = -1;
+let animFrame = null;
+let isTracing = false;
+let sessionStart = null;
+let timerInterval = null;
+
+// Trace history: each wrist keeps its own path
+let leftPath = [];   // {x, y, t, speed}
+let rightPath = [];
+let prevLeft = null;
+let prevRight = null;
+
+// Palette (ink on paper feel; user can cycle)
+const palettes = [
+  { name: 'Sumi', bg: '#f4efe6', left: 'rgba(40,36,32,ALPHA)', right: 'rgba(90,74,58,ALPHA)' },
+  { name: 'Ochre', bg: '#2a2320', left: 'rgba(212,165,116,ALPHA)', right: 'rgba(232,221,208,ALPHA)' },
+  { name: 'Sea', bg: '#eef0ec', left: 'rgba(58,84,94,ALPHA)', right: 'rgba(122,140,120,ALPHA)' },
+  { name: 'Ember', bg: '#1c1714', left: 'rgba(196,110,74,ALPHA)', right: 'rgba(160,120,150,ALPHA)' }
+];
+let paletteIndex = 0;
+
+const LM = { LEFT_WRIST: 15, RIGHT_WRIST: 16 };
+
+// ================= MODEL =================
+async function loadModel() {
+  const statusEl = document.getElementById('status');
+  statusEl.textContent = 'preparing…';
+  try {
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+    );
+    poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+        delegate: "GPU"
+      },
+      runningMode: "VIDEO",
+      numPoses: 1,
+      minPoseDetectionConfidence: 0.5,
+      minPosePresenceConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+    statusEl.textContent = 'ready';
+    const btn = document.getElementById('begin-btn');
+    btn.disabled = false;
+    btn.classList.remove('disabled');
+  } catch (err) {
+    statusEl.textContent = 'could not load — check connection';
+    console.error(err);
+  }
+}
+
+// ================= SESSION =================
+async function beginSession() {
+  const video = document.getElementById('video');
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 1280, height: 720, facingMode: 'user' }
+    });
+    video.srcObject = stream;
+    video.addEventListener('loadeddata', () => {
+      isTracing = true;
+      sessionStart = Date.now();
+      leftPath = []; rightPath = [];
+      prevLeft = null; prevRight = null;
+
+      initCanvas();
+      document.getElementById('intro').classList.add('hidden');
+      document.getElementById('session-ui').classList.add('visible');
+
+      timerInterval = setInterval(updateTimer, 1000);
+      traceLoop();
+    }, { once: true });
+  } catch (err) {
+    document.getElementById('status').textContent = 'camera declined';
+  }
+}
+
+function endSession() {
+  isTracing = false;
+  if (animFrame) cancelAnimationFrame(animFrame);
+  clearInterval(timerInterval);
+
+  const video = document.getElementById('video');
+  if (video.srcObject) {
+    video.srcObject.getTracks().forEach(t => t.stop());
+    video.srcObject = null;
+  }
+
+  // Finishing state: sign the piece
+  document.getElementById('session-ui').classList.remove('visible');
+  document.getElementById('finish-ui').classList.add('visible');
+  signArtifact();
+}
+
+function newSession() {
+  document.getElementById('finish-ui').classList.remove('visible');
+  document.getElementById('intro').classList.remove('hidden');
+}
+
+function updateTimer() {
+  const elapsed = Math.floor((Date.now() - sessionStart) / 1000);
+  const m = String(Math.floor(elapsed / 60)).padStart(2, '0');
+  const s = String(elapsed % 60).padStart(2, '0');
+  document.getElementById('timer').textContent = `${m}:${s}`;
+}
+
+// ================= CANVAS =================
+function initCanvas() {
+  const canvas = document.getElementById('trace-canvas');
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = window.innerWidth * dpr;
+  canvas.height = window.innerHeight * dpr;
+  canvas.style.width = window.innerWidth + 'px';
+  canvas.style.height = window.innerHeight + 'px';
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.fillStyle = palettes[paletteIndex].bg;
+  ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+  document.body.style.background = palettes[paletteIndex].bg;
+}
+
+// ================= TRACE LOOP =================
+function traceLoop() {
+  if (!isTracing) return;
+  const video = document.getElementById('video');
+
+  if (video.currentTime !== lastVideoTime && poseLandmarker && video.videoWidth) {
+    lastVideoTime = video.currentTime;
+    const results = poseLandmarker.detectForVideo(video, performance.now());
+
+    if (results.landmarks && results.landmarks.length > 0) {
+      const lms = results.landmarks[0];
+      const w = window.innerWidth, h = window.innerHeight;
+
+      // Mirror x so movement matches intuition (like a mirror)
+      const lw = lms[LM.LEFT_WRIST];
+      const rw = lms[LM.RIGHT_WRIST];
+
+      if (lw.visibility > 0.55) {
+        const pt = { x: (1 - lw.x) * w, y: lw.y * h, t: Date.now() };
+        drawSegment(prevLeft, pt, 'left');
+        prevLeft = pt;
+        leftPath.push(pt);
+      } else {
+        prevLeft = null; // lift the pen when wrist not visible
+      }
+
+      if (rw.visibility > 0.55) {
+        const pt = { x: (1 - rw.x) * w, y: rw.y * h, t: Date.now() };
+        drawSegment(prevRight, pt, 'right');
+        prevRight = pt;
+        rightPath.push(pt);
+      } else {
+        prevRight = null;
+      }
+    } else {
+      prevLeft = null;
+      prevRight = null;
+    }
+  }
+
+  animFrame = requestAnimationFrame(traceLoop);
+}
+
+// ================= DRAWING =================
+// Speed maps to weight & opacity:
+//   slow, dwelling motion -> broad, translucent wash (effleurage feel)
+//   fast motion -> thin, darker, more incisive line
+function drawSegment(prev, curr, hand) {
+  if (!prev) return;
+  const canvas = document.getElementById('trace-canvas');
+  const ctx = canvas.getContext('2d');
+  const pal = palettes[paletteIndex];
+
+  const dx = curr.x - prev.x;
+  const dy = curr.y - prev.y;
+  const dt = Math.max(curr.t - prev.t, 1);
+  const dist = Math.hypot(dx, dy);
+  const speed = dist / dt; // px per ms
+
+  // Skip teleports (tracking glitches)
+  if (dist > 250) return;
+
+  // Slow: wide + faint. Fast: narrow + darker.
+  const lineWidth = Math.max(0.6, 26 - speed * 30);
+  const alpha = Math.min(0.5, 0.04 + speed * 0.5);
+
+  const color = (hand === 'left' ? pal.left : pal.right).replace('ALPHA', alpha.toFixed(3));
+
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lineWidth;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(prev.x, prev.y);
+  ctx.lineTo(curr.x, curr.y);
+  ctx.stroke();
+
+  // Dwelling: if nearly still, deposit a soft pooled mark (ink gathering)
+  if (speed < 0.03 && dist < 3) {
+    const poolColor = (hand === 'left' ? pal.left : pal.right).replace('ALPHA', '0.012');
+    ctx.fillStyle = poolColor;
+    ctx.beginPath();
+    ctx.arc(curr.x, curr.y, 20, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// ================= SIGNATURE =================
+function signArtifact() {
+  const canvas = document.getElementById('trace-canvas');
+  const ctx = canvas.getContext('2d');
+  const pal = palettes[paletteIndex];
+  const isDark = ['Ochre', 'Ember'].includes(pal.name);
+  const inkColor = isDark ? 'rgba(232,221,208,0.5)' : 'rgba(40,36,32,0.5)';
+
+  const elapsed = Math.floor((Date.now() - sessionStart) / 1000);
+  const m = Math.floor(elapsed / 60);
+  const date = new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
+  const totalPoints = leftPath.length + rightPath.length;
+
+  ctx.font = '300 13px "DM Mono", monospace';
+  ctx.fillStyle = inkColor;
+  ctx.textAlign = 'right';
+  ctx.fillText(`${date} · ${m} min · ${totalPoints.toLocaleString()} gestures`, window.innerWidth - 24, window.innerHeight - 24);
+}
+
+// ================= SAVE =================
+function saveArtifact() {
+  const canvas = document.getElementById('trace-canvas');
+  const a = document.createElement('a');
+  const date = new Date().toISOString().slice(0, 10);
+  a.download = `session-trace-${date}.png`;
+  a.href = canvas.toDataURL('image/png');
+  a.click();
+}
+
+// ================= PALETTE =================
+function cyclePalette() {
+  paletteIndex = (paletteIndex + 1) % palettes.length;
+  document.getElementById('palette-name').textContent = palettes[paletteIndex].name;
+  document.body.style.background = palettes[paletteIndex].bg;
+  // Only repaint bg if not mid-session
+  if (!isTracing) {
+    const canvas = document.getElementById('trace-canvas');
+    const ctx = canvas.getContext('2d');
+    if (canvas.width > 0) {
+      ctx.fillStyle = palettes[paletteIndex].bg;
+      ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+    }
+  }
+}
+
+// ================= INIT =================
+document.addEventListener('DOMContentLoaded', () => {
+  loadModel();
+  document.getElementById('begin-btn').addEventListener('click', beginSession);
+  document.getElementById('end-btn').addEventListener('click', endSession);
+  document.getElementById('save-btn').addEventListener('click', saveArtifact);
+  document.getElementById('new-btn').addEventListener('click', newSession);
+  document.getElementById('palette-btn').addEventListener('click', cyclePalette);
+  document.getElementById('palette-name').textContent = palettes[0].name;
+});
+</script>
+
+<style>
+  :root {
+    --ink: #282420;
+    --faded: #8a7f72;
+    --paper: #f4efe6;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: var(--paper);
+    font-family: 'Cormorant Garamond', serif;
+    height: 100vh;
+    overflow: hidden;
+    transition: background 0.6s;
+  }
+
+  /* Hidden camera feed — never displayed */
+  #video {
+    position: absolute;
+    width: 1px; height: 1px;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  #trace-canvas {
+    position: fixed;
+    inset: 0;
+    z-index: 1;
+  }
+
+  /* ---- INTRO ---- */
+  #intro {
+    position: fixed; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    gap: 2rem; z-index: 10;
+    background: var(--paper);
+    transition: opacity 0.8s, visibility 0.8s;
+  }
+
+  #intro.hidden { opacity: 0; visibility: hidden; }
+
+  .title {
+    font-size: 3.2rem;
+    font-weight: 300;
+    font-style: italic;
+    color: var(--ink);
+    letter-spacing: 0.02em;
+  }
+
+  .subtitle {
+    font-family: 'DM Mono', monospace;
+    font-size: 0.68rem;
+    letter-spacing: 0.3em;
+    text-transform: uppercase;
+    color: var(--faded);
+    text-align: center;
+    line-height: 2.2;
+    max-width: 400px;
+  }
+
+  #status {
+    font-family: 'DM Mono', monospace;
+    font-size: 0.6rem;
+    letter-spacing: 0.2em;
+    color: var(--faded);
+  }
+
+  .begin {
+    padding: 0.9rem 2.5rem;
+    background: transparent;
+    border: 1px solid var(--ink);
+    color: var(--ink);
+    font-family: 'Cormorant Garamond', serif;
+    font-size: 1.2rem;
+    font-style: italic;
+    cursor: pointer;
+    transition: all 0.3s;
+    border-radius: 0;
+  }
+
+  .begin:hover:not(.disabled) { background: var(--ink); color: var(--paper); }
+  .begin.disabled { opacity: 0.3; cursor: wait; }
+
+  .palette-picker {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    font-family: 'DM Mono', monospace;
+    font-size: 0.62rem;
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+    color: var(--faded);
+  }
+
+  #palette-btn {
+    background: transparent;
+    border: 1px solid rgba(138,127,114,0.4);
+    color: var(--faded);
+    font-family: 'DM Mono', monospace;
+    font-size: 0.62rem;
+    letter-spacing: 0.12em;
+    padding: 0.35rem 0.9rem;
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+  #palette-btn:hover { border-color: var(--ink); color: var(--ink); }
+
+  .privacy-note {
+    position: absolute;
+    bottom: 2rem;
+    font-family: 'DM Mono', monospace;
+    font-size: 0.55rem;
+    letter-spacing: 0.12em;
+    color: rgba(138,127,114,0.75);
+    text-align: center;
+    line-height: 1.9;
+    max-width: 420px;
+    padding: 0 1rem;
+  }
+
+  /* ---- SESSION UI (minimal chrome) ---- */
+  #session-ui {
+    position: fixed;
+    top: 1.25rem; right: 1.5rem;
+    display: flex;
+    align-items: center;
+    gap: 1.25rem;
+    z-index: 20;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.5s;
+  }
+  #session-ui.visible { opacity: 1; visibility: visible; }
+
+  #timer {
+    font-family: 'DM Mono', monospace;
+    font-size: 0.7rem;
+    letter-spacing: 0.15em;
+    color: var(--faded);
+    mix-blend-mode: difference;
+    filter: invert(0.4);
+  }
+
+  .end {
+    background: transparent;
+    border: 1px solid rgba(138,127,114,0.5);
+    color: var(--faded);
+    font-family: 'DM Mono', monospace;
+    font-size: 0.6rem;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    padding: 0.45rem 1.1rem;
+    cursor: pointer;
+    transition: all 0.25s;
+  }
+  .end:hover { border-color: var(--ink); color: var(--ink); background: rgba(255,255,255,0.4); }
+
+  /* ---- FINISH UI ---- */
+  #finish-ui {
+    position: fixed;
+    bottom: 2rem; left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 1rem;
+    z-index: 20;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.6s;
+  }
+  #finish-ui.visible { opacity: 1; visibility: visible; }
+
+  .finish-btn {
+    padding: 0.7rem 1.8rem;
+    background: rgba(255,255,255,0.85);
+    border: 1px solid var(--ink);
+    color: var(--ink);
+    font-family: 'Cormorant Garamond', serif;
+    font-size: 1.05rem;
+    font-style: italic;
+    cursor: pointer;
+    transition: all 0.25s;
+    backdrop-filter: blur(3px);
+  }
+  .finish-btn:hover { background: var(--ink); color: var(--paper); }
+</style>
+</head>
+<body>
+
+<video id="video" autoplay playsinline muted></video>
+<canvas id="trace-canvas"></canvas>
+
+<!-- INTRO -->
+<div id="intro">
+  <div class="title">Session Trace</div>
+  <div class="subtitle">
+    the path of the hands, drawn as it moves ·
+    slow strokes pool wide and pale ·
+    quick gestures cut thin and dark
+  </div>
+  <div class="palette-picker">
+    Palette: <span id="palette-name">Sumi</span>
+    <button id="palette-btn">change</button>
+  </div>
+  <button class="begin disabled" id="begin-btn" disabled>begin</button>
+  <div id="status">initializing</div>
+  <div class="privacy-note">
+    no video is recorded or stored — the camera is read only for wrist coordinates,
+    which become the drawing · the image you save contains only the trace
+  </div>
+</div>
+
+<!-- DURING SESSION -->
+<div id="session-ui">
+  <span id="timer">00:00</span>
+  <button class="end" id="end-btn">finish</button>
+</div>
+
+<!-- AFTER SESSION -->
+<div id="finish-ui">
+  <button class="finish-btn" id="save-btn">save artifact</button>
+  <button class="finish-btn" id="new-btn">new session</button>
+</div>
+
+</body>
+</html>
